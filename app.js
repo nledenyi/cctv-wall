@@ -98,6 +98,26 @@ function clearStatus() {
 /* ------------------------------------------------------------------ player */
 
 /**
+ * The shortest gap this page will ever leave between one Birdseye socket
+ * closing and the next one opening.
+ *
+ * Frigate hands its Birdseye restream to go2rtc as raw YUV down a FIFO, with
+ * no frame markers, and the writer only learns that a reader has gone when a
+ * write fails. go2rtc kills that reader as soon as the last consumer leaves
+ * and starts a fresh one as soon as a consumer returns, so a page that comes
+ * back inside a single Birdseye frame (~100 ms at 10 fps) is never noticed:
+ * the new reader inherits a pipe still holding the tail of a half-written
+ * frame and decodes every frame after it at the wrong offset. That is a wall
+ * of colour-shifted garbage which only a Frigate restart clears. A frame's
+ * worth of silence is what lets the next write fail, and a failed write is
+ * what makes Frigate throw the pipe away.
+ *
+ * reconnect() has always waited at least this long and has never caused it.
+ * The first connect after a restart, which used to be immediate, has.
+ */
+const RECONNECT_BASE_MS = 1000;
+
+/**
  * Plays a go2rtc stream into a video element over MSE, and keeps it playing:
  * a closed socket reconnects with backoff, and a picture that stops advancing
  * is treated the same way as a closed socket.
@@ -280,7 +300,7 @@ class MsePlayer {
   reconnect() {
     if (this.reconnectTimer) return;
 
-    const wait = Math.min(1000 * 2 ** this.retry++, 10000);
+    const wait = Math.min(RECONNECT_BASE_MS * 2 ** this.retry++, 10000);
     setStatus(`Reconnecting in ${Math.round(wait / 1000)}s`, "bad");
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
@@ -588,7 +608,10 @@ function activity() {
 idle(false);
 
 if (HOST) {
-  wall.play(BIRDSEYE);
+  // Deliberately not immediate: see RECONNECT_BASE_MS. Restarting this app
+  // closes the old socket, and connecting straight away reopens it about
+  // 25 ms later, which is the one path that corrupts the Birdseye stream.
+  setTimeout(() => wall.play(BIRDSEYE), RECONNECT_BASE_MS);
 } else {
   // Nothing is configured, which is not a failure and must not be treated as
   // one: the reconnect loop would replace this with a countdown every few
