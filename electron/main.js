@@ -16,6 +16,7 @@ const { pathToFileURL } = require("url");
 
 const configStore = require("./config");
 const { describe: describeUpdate } = require("./updates");
+const { frigateOriginFor, withOrigin } = require("./origin");
 
 let config = null;
 let win = null;
@@ -722,6 +723,23 @@ if (!app.requestSingleInstanceLock()) {
     .whenReady()
     .then(() => {
       config = configStore.load();
+
+      // Frigate refuses a WebSocket whose Origin is not its own host, and a
+      // file:// page has none, so the wall's sockets to the configured Frigate
+      // carry Frigate's origin (see origin.js). Read per request, so a changed
+      // host in the settings applies without a restart. A session takes one
+      // such listener: anything else that needs headers belongs in this one.
+      session.defaultSession.webRequest.onBeforeSendHeaders(
+        { urls: ["ws://*/*", "wss://*/*"] },
+        (details, callback) => {
+          const origin = frigateOriginFor(details.url, frigateAuthority());
+          callback({
+            requestHeaders: origin
+              ? withOrigin(details.requestHeaders, origin)
+              : details.requestHeaders,
+          });
+        },
+      );
 
       // the default menu is installed unless one is set, and it keeps
       // Ctrl+Q, Ctrl+W, Ctrl+Shift+I and F11 live behind a hidden menu bar,

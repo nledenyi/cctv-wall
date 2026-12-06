@@ -1,6 +1,6 @@
 {
   "name": "cctv-wall",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Frigate Birdseye wall viewer: click a tile to open that camera full screen",
   "author": "Norbert Ledényi",
   "license": "MIT",
@@ -9,7 +9,7 @@
   "scripts": {
     "start": "electron .",
     "dist": "electron-builder --win --publish never",
-    "test": "node --test electron/displays.test.js electron/config.test.js electron/updates.test.js"
+    "test": "node --test electron/displays.test.js electron/config.test.js electron/updates.test.js electron/origin.test.js"
   },
   "devDependencies": {
     "electron": "^43.2.0",
