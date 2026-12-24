@@ -111,12 +111,23 @@ test("a wall that boots before Frigate logs in once Frigate is up", async () => 
   assert.equal(main.cookies.length, 0);
 
   await pass(5000);
-  assert.equal(main.wall().loads.length, 1, "a failed retry must not reload");
   up = true;
   await pass(10000);
-  assert.equal(main.wall().loads.length, 2);
+  assert.equal(main.cookies.length, 1);
+  // the page reconnects with the cookie by itself
+  assert.equal(main.wall().loads.length, 1);
   assert.equal(main.cookies[0].sameSite, "no_restriction");
   assert.equal(main.cookies[0].url, "https://nas:8971");
+});
+
+test("a session is renewed before it runs out, without a reload", async () => {
+  const main = await startMain(
+    { ...TLS, reloadHours: 0 },
+    { login: async () => ({ ok: true, cookie: { name: "t", value: "1" } }) },
+  );
+  for (let hour = 0; hour < 24; hour++) await pass(3600000);
+  assert.ok(main.cookies.length >= 4, `${main.cookies.length} logins in a day`);
+  assert.equal(main.wall().loads.length, 1);
 });
 
 test("wrong credentials are reported and not tried again", async () => {

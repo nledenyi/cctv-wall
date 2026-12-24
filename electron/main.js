@@ -217,6 +217,8 @@ function ensureWindow() {
 const RELOAD_AFTER_CRASH_MS = 3000;
 const LOGIN_RETRY_MS = 5000;
 const LOGIN_RETRY_MAX_MS = 60000;
+// a Frigate session lasts 24 hours unless configured otherwise
+const LOGIN_RENEW_MS = 6 * 60 * 60 * 1000;
 
 /**
  * Load the wall, logging in first if it is pointed at Frigate's TLS port.
@@ -233,31 +235,34 @@ async function loadRenderer() {
   const generation = ++loadGeneration;
   clearTimeout(loginTimer);
 
-  const outcome = await signIn(generation);
-  if (generation !== loadGeneration || !alive(win)) return;
+  await keepSignedIn(generation, LOGIN_RETRY_MS);
 
   // loaded even without a session, so the wall can say that it is trying
-  win.loadURL(rendererUrl());
-  if (outcome === "retry") retryLogin(generation, LOGIN_RETRY_MS);
+  if (generation === loadGeneration && alive(win)) win.loadURL(rendererUrl());
 }
 
 /**
- * Keep trying to log in, and load the wall again once it works.
+ * Log in now, and again later: soon if Frigate did not answer, which is usual
+ * for a wall PC that boots faster than Frigate does, and well before the
+ * session runs out if it did.
  *
- * The usual case is a wall PC that boots faster than Frigate does. The page
- * cannot get out of that by itself: its sockets reconnect forever without the
- * cookie they need.
+ * The page needs no telling. Its sockets keep reconnecting, and carry the new
+ * cookie as soon as there is one.
  */
-function retryLogin(generation, wait) {
-  loginTimer = setTimeout(async () => {
-    const outcome = await signIn(generation);
-    if (generation !== loadGeneration || !alive(win)) return;
+async function keepSignedIn(generation, retryWait) {
+  const outcome = await signIn(generation);
+  if (generation !== loadGeneration) return;
 
-    if (outcome === "ready") win.loadURL(rendererUrl());
-    if (outcome === "retry") {
-      retryLogin(generation, Math.min(wait * 2, LOGIN_RETRY_MAX_MS));
-    }
-  }, wait);
+  const again = (wait, nextRetryWait) => {
+    loginTimer = setTimeout(
+      () => keepSignedIn(generation, nextRetryWait),
+      wait,
+    );
+  };
+  if (outcome === "ready") again(LOGIN_RENEW_MS, LOGIN_RETRY_MS);
+  if (outcome === "retry") {
+    again(retryWait, Math.min(retryWait * 2, LOGIN_RETRY_MAX_MS));
+  }
 }
 
 /**
@@ -267,7 +272,7 @@ function retryLogin(generation, wait) {
  * Chromium would drop a cookie without an explicit SameSite. We own the cookie
  * jar, so it is stored with sameSite "no_restriction".
  *
- * @returns {Promise<"ready" | "retry" | "rejected">}
+ * @returns {Promise<"ready" | "not-needed" | "retry" | "rejected">}
  */
 async function signIn(generation) {
   const address = parseAddress(config.frigateHost);
@@ -277,7 +282,7 @@ async function signIn(generation) {
   // be a worse default than not being logged in
   if (!address?.secure || !frigateUser || !frigatePassword) {
     setLoginProblem(null);
-    return "ready";
+    return "not-needed";
   }
 
   const result = await frigate.login(address, frigateUser, frigatePassword);

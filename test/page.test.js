@@ -173,6 +173,23 @@ test("a picture that never comes is not reported as connected", async () => {
   await until(async () => (await evaluate("wall.retry")) === 2, "backoff", 15000);
 });
 
+test("a format the browser cannot play is named", async () => {
+  mock.streams.birdseye = { codec: 'video/mp4; codecs="nope"' };
+  await open();
+  await until(async () => /cannot play.*nope/.test(await chip()), "the reason");
+  mock.streams.birdseye = "play";
+  await wallPlaying();
+});
+
+test("a picture that breaks is replaced at once, not after a stall", async () => {
+  await openPlaying();
+  await evaluate(
+    "wall.buffer.appendBuffer = () => { throw new Error('decode error') }",
+  );
+  await until(async () => /Playback failed/.test(await chip()), "the reason", 3000);
+  await wallPlaying();
+});
+
 test("a host that never answers is reported and retried", async () => {
   await page.clock.install();
   await open();

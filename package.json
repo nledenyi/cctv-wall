@@ -1,6 +1,6 @@
 {
   "name": "cctv-wall",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Frigate Birdseye wall viewer: click a tile to open that camera full screen",
   "author": "Norbert Ledényi",
   "license": "MIT",

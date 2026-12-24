@@ -17,7 +17,8 @@
       }
       body {
         margin: 0;
-        padding: 22px;
+        /* the bottom leaves room for the footer */
+        padding: 22px 22px 64px;
         background: var(--bg);
         color: var(--text);
         font:
@@ -115,28 +116,26 @@
       button:disabled {
         color: var(--muted);
       }
-      #version {
+      footer {
         position: fixed;
-        left: 22px;
-        bottom: 18px;
+        inset: auto 0 0;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 8px 22px;
+        background: var(--bg);
+        border-top: 1px solid var(--line);
         color: var(--muted);
         font-size: 12px;
-        pointer-events: none;
       }
       /* nothing to press, so the only feedback that a change took is this */
       #saved {
-        position: fixed;
-        right: 22px;
-        bottom: 18px;
         padding: 5px 12px;
         background: var(--panel);
         border: 1px solid var(--line);
         border-radius: 999px;
-        color: var(--muted);
-        font-size: 12px;
         opacity: 0;
         transition: opacity 200ms ease;
-        pointer-events: none;
       }
       #saved.on {
         opacity: 1;
@@ -263,8 +262,10 @@
       </div>
     </fieldset>
 
-    <span id="version"></span>
-    <span id="saved">Saved</span>
+    <footer>
+      <span id="version"></span>
+      <span id="saved">Saved</span>
+    </footer>
 
     <script>
       const CHECKBOXES = ["alwaysOnTop", "autoStart", "keepDisplayAwake"];

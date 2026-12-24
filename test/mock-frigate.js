@@ -8,6 +8,7 @@
  *   "play"         a real picture, in real time (the default for `birdseye`)
  *   "no-frames"    agrees on a codec, then sends nothing
  *   "silent"       opens and never answers
+ *   { codec }      agrees on that codec instead of the clip's
  *   { error }      what go2rtc sends when it cannot serve the stream
  */
 
@@ -74,6 +75,8 @@ async function startMock({ tls = false } = {}) {
     origins: [],
     // while false, a socket upgrade is accepted and never answered
     answer: true,
+    // while false, a login gets the 502 of a Frigate that is still starting
+    loginReady: true,
   };
 
   const layoutSockets = new Set();
@@ -88,6 +91,7 @@ async function startMock({ tls = false } = {}) {
 
   function handle(req, res) {
     if (tls && req.method === "POST" && req.url === "/api/login") {
+      if (!mock.loginReady) return res.writeHead(502).end();
       // SameSite as Frigate sends it, which a file:// page's socket would lose
       return res
         .writeHead(200, { "Set-Cookie": `${SESSION}; HttpOnly; SameSite=lax` })
@@ -127,7 +131,7 @@ async function startMock({ tls = false } = {}) {
         return ws.send(JSON.stringify({ type: "error", value: mode.error }));
       }
 
-      ws.send(JSON.stringify({ type: "mse", value: CODEC }));
+      ws.send(JSON.stringify({ type: "mse", value: mode.codec ?? CODEC }));
       ws.send(clip.init);
       if (mode === "no-frames") return;
 

@@ -101,15 +101,19 @@ test("a kiosk plays the wall, fills the screen and survives a crash", { skip }, 
   await until(inKiosk, "kiosk after the crash");
 });
 
-test("a TLS Frigate is logged in to and its own certificate accepted", { skip }, async () => {
+test("a TLS Frigate that starts late is logged in to, its own certificate accepted", { skip }, async () => {
   mock = await startMock({ tls: true });
+  // as when the wall PC boots faster than Frigate does
+  mock.loginReady = false;
   await launch({
     windowMode: "window",
     frigateHost: `wss://${mock.host}`,
     frigateUser: "viewer",
     frigatePassword: "secret",
   });
-  await until(playing, "the wall to play");
+  await pageAt("index.html");
+  mock.loginReady = true;
+  await until(playing, "the wall to play", 40000);
   assert.deepEqual([...new Set(mock.origins)], [`https://${mock.host}`]);
 });
 

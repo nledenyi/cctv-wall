@@ -204,7 +204,11 @@ class MsePlayer {
       try {
         this.buffer.appendBuffer(queue.shift());
       } catch (err) {
+        // the rest builds on the chunk that was just lost, and an element that
+        // has hit a decode error refuses every one after it: start over
         console.warn("appendBuffer failed", err);
+        queue.length = 0;
+        this.drop("Playback failed");
       }
     };
 
@@ -239,7 +243,15 @@ class MsePlayer {
       if (msg.type !== "mse" || this.buffer || !this.media) return;
 
       const media = this.media;
-      const buffer = media.addSourceBuffer(msg.value);
+      let buffer;
+      try {
+        buffer = media.addSourceBuffer(msg.value);
+      } catch (err) {
+        console.warn("addSourceBuffer failed", err);
+        return this.drop(
+          `${streamLabel(src)}: this browser cannot play ${msg.value}`,
+        );
+      }
       buffer.mode = "segments";
       buffer.addEventListener("updateend", () => {
         // a late event from a stream that has since been torn down
