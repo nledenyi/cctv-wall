@@ -174,12 +174,14 @@ body {
   opacity: 0;
   pointer-events: none;
   transition: opacity 180ms ease;
-  animation: spin 900ms linear infinite;
 }
 
 #spinner.on {
   opacity: 1;
   transition: opacity 200ms ease 250ms;
+  /* only while shown: a hidden animation still wakes the renderer 60 times a
+     second */
+  animation: spin 900ms linear infinite;
 }
 
 @keyframes spin {
