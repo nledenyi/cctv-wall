@@ -10,9 +10,10 @@ server {
         try_files $uri $uri/ /index.html;
     }
 
-    # Frigate's layout socket and go2rtc's stream sockets, served from this
-    # origin so the page can talk to them over TLS once it is behind Traefik
-    location ~ ^/(ws$|live/) {
+    # The two sockets the page opens and nothing else of Frigate, served from
+    # this origin so that they work over TLS behind another proxy, and so that
+    # Frigate's origin check passes
+    location ~ ^/(ws|live/mse/api/ws)$ {
         proxy_pass http://${FRIGATE_HOST};
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;

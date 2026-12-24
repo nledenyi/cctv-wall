@@ -2,13 +2,13 @@
 
 A single page that shows Frigate's Birdseye canvas full screen, and turns a
 click on a tile into that camera full screen. Click anywhere, or press Escape,
-to go back to the wall. Built for a Windows machine driving a display, with
-Electron as the eventual wrapper.
+to go back to the wall. Built for a Windows machine driving a display, as an
+Electron app, and usable from any browser.
 
 ```
 npm start                      # the packaged app, against the saved config
 python3 serve.py 8099          # just the page, http://<host>:8099/?host=…:5000
-npm test                       # the monitor matching, which has real edge cases
+npm test                       # everything, see Tests
 npm run dist                   # a Windows installer, into release/
 ```
 
@@ -22,7 +22,7 @@ Frigate's own TLS port with nothing in between, whatever protocol the page
 itself was loaded over.
 
 ```
-?host=10.0.0.5:5000            # scheme follows the page, as before
+?host=10.0.0.5:5000            # scheme follows the page
 ?host=wss://10.0.0.5:8971      # Frigate's TLS port, from any page
 ```
 
@@ -45,9 +45,9 @@ Three things worth knowing before changing that file:
   failure it avoids is a window opening at coordinates no monitor covers, which
   looks exactly like a crash.
 - **Kiosk plus always-on-top plus start-with-Windows composes into a machine
-  you cannot easily leave.** The quit shortcut and the tray icon are both ways
-  out, deliberately, and a shortcut that fails to register is logged rather
-  than swallowed.
+  you cannot easily leave.** The escape shortcut, which leaves full screen, and
+  the tray icon, which can also quit, are both ways out, deliberately. A
+  shortcut that could not be registered says so in the settings window.
 - **The first run is deliberately timid**: a plain window, not on top, with the
   settings window open in front of it. It looks like an unfinished default and
   is not one. Until a host is saved there is no wall to show, so the only thing
@@ -65,13 +65,14 @@ nothing installed when the app happens to quit - `autoDownload` and
 nobody sits in front of, so an update that decides its own moment is an update
 that takes the cameras away at the wrong one.
 
-Two things carry it, and neither is obvious from the code that uses them:
+Three things carry it, and none is obvious from the code that uses them:
 
 - **`latest.yml` and the `.exe.blockmap` are the update feed.** electron-builder
   writes them because a `publish` provider is configured, not because anything
   is published, and the release workflow uploads them beside the installer. A
-  release without them is a release nothing can update to, which is why the
-  build fails rather than warns if they are not there. Releases before v0.2.1
+  release without them is a release nothing can update to, so the workflow
+  checks that they were built, and that the tag matches `package.json`: the
+  updater compares versions, not tags. Releases before v0.2.1
   do not have them, so getting onto the first version that can update itself
   costs one manual install.
 - **The installer filename may not contain spaces.** electron-builder writes a
@@ -102,7 +103,7 @@ Two things, and the second one is easy to miss:
 - **`go2rtc.streams` for every camera you want to be able to click.** Frigate
   restreams birdseye by itself but not the cameras, and the wall opens
   `live/mse/api/ws?src=<camera>` on a click. Without it the wall looks fine until
-  someone clicks a tile and gets a black screen with no error.
+  someone clicks a tile, and then says which entry is missing.
 
 `testrig/` is a stock Frigate with five public streams that the wall can be
 pointed at, and it is where that requirement was found.
@@ -125,18 +126,31 @@ comes from the video's own `videoWidth`/`videoHeight`, which is the same thing.
 
 Everything the page needs arrives over two websockets, `ws` for the layout and
 `live/mse/api/ws` for the picture, both relative to wherever the page is served
-from. Websockets are not subject to CORS, so the page runs from any origin
-without Frigate having to allow it.
+from. Websockets are not subject to CORS, but Frigate versions after 0.19 do
+their own check: the page and Frigate must have the **same host name** (the port
+does not matter), or both sockets are refused with a 403 and the page only ever
+says "Reconnecting". The Windows app sends Frigate's own origin, see
+`electron/origin.js`. A page has to be served through a proxy such as
+`deploy/`, or from the host Frigate runs on. For development, tunnel Frigate's
+port and use the same name for both:
+
+```
+ssh -N -L 5000:localhost:5000 <frigate>
+python3 serve.py 8099          # http://localhost:8099/?host=localhost:5000
+```
 
 The flip side is that a page loaded over https cannot open a `ws://` socket. That
 used to mean something always had to bridge the two. It no longer does: Frigate's
 integrated nginx serves both sockets over TLS on port 8971, so
-`?host=wss://<frigate>:8971` needs no bridge at all.
+`?host=wss://<frigate>:8971` needs no bridge, subject to the host name check
+above.
 
 What it needs instead is a certificate the client trusts. Frigate generates its
 own, and a page cannot ask a `WebSocket` to overlook that - there is no such
 flag, and the handshake fails with a bare `error` event that looks like a broken
-app. Electron gets around it in `main.js`, for the configured host only.
+app. The Windows app accepts it, for the configured host only. That encrypts the
+connection but does not prove who is at the other end: something on your network
+posing as Frigate would be sent the login, so give the wall a viewer account.
 Everything else wants a real certificate mounted at
 `/etc/letsencrypt/live/frigate/`, or one manual click-through per browser
 profile.
@@ -144,8 +158,14 @@ profile.
 The other way round is to put a proxy next to the page, so both sockets are
 same-origin and the page never has to reach Frigate itself. `deploy/` is that:
 an nginx stack taking `FRIGATE_HOST` from the environment through an `envsubst`
-template, forwarding `ws` and `live/` to Frigate and serving the page beside
-them.
+template, forwarding the page's two sockets to Frigate and serving the page
+beside them. **Anyone who can reach that proxy is an admin on your Frigate**,
+because port 5000 treats everyone as one and the layout socket takes commands
+too. It listens on loopback only until you put something with a login in front.
+
+Hosting the page any other way means copying `index.html`, `app.js` and
+`style.css` together. Do that again after each release: an old `app.js` keeps
+its old bugs, and one of them corrupted the Birdseye stream for every viewer.
 
 This is also why the page builds its socket URLs from **its own directory**
 rather than from the root. It works unchanged at the root of a host of its own
@@ -176,13 +196,32 @@ the moment the camera has a real frame, measured at 956ms.
 
 ## Staying up
 
-- The stream socket reconnects with backoff, 1s doubling to 10s.
-- A picture that stops advancing for 6s is treated as a dead socket and closed,
-  which puts it through the same reconnect path.
+- The stream socket reconnects with backoff, 1s doubling to 10s, and starts over
+  only once there is a picture. The first second is a floor, not a courtesy: see
+  `RECONNECT_BASE_MS` in `app.js`.
+- A picture that stops advancing for 6s, a socket that does not open within 10s
+  and an error from go2rtc all go through that same path, with the reason on
+  screen. The one thing that stops for good is a camera go2rtc does not know.
+- On the TLS port the Windows app keeps retrying the login until Frigate is up.
 - Switching streams closes the old `MediaSource` out with `endOfStream()` and
   releases the element, otherwise the abandoned decoder starves the new one.
 - The buffer is trimmed to 15s, and playback that falls more than 5s behind the
   live edge is nudged forward to a second short of it.
+
+## Tests
+
+`npm test` needs Google Chrome and `openssl` installed.
+
+- `electron/*.test.js`: the modules `main.js` is built from, which know nothing
+  about Electron.
+- `test/page.test.js`: the page in Chrome, against a mock Frigate on loopback
+  (`test/mock-frigate.js`) that can be told to fail in the ways a real one does.
+- `test/main.test.js`: the decisions in `main.js`, with a fake Electron.
+- `test/app.test.js`: the real app in the real Electron. Skipped without a
+  display, so on a headless Linux machine only CI runs it, on Windows.
+
+Never point a test at a Frigate somebody is watching. Reconnecting to Birdseye
+too quickly breaks the stream for every viewer until Frigate restarts.
 
 ## Known unknown
 

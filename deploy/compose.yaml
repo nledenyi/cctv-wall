@@ -1,10 +1,14 @@
+# WARNING: whoever can reach this proxy is an admin on your Frigate. Port 5000
+# treats every connection as one, and the layout socket takes commands as well as
+# answering questions. Put a login in front before publishing it any wider than
+# the loopback address below.
 services:
   cctv-wall:
     image: nginx:alpine
     container_name: cctv-wall
     restart: unless-stopped
     ports:
-      - "8099:80"
+      - "127.0.0.1:8099:80"
     environment:
       # host:port of your Frigate, as this container reaches it. Port 5000 is
       # Frigate's unauthenticated http port, which is what this proxy wants:
@@ -12,7 +16,12 @@ services:
       # not need to hold a login.
       FRIGATE_HOST: "${FRIGATE_HOST:?set FRIGATE_HOST, e.g. 10.0.0.5:5000}"
     volumes:
-      - ./site:/usr/share/nginx/html:ro
+      # one by one, so the rest of the checkout is not served. After a git pull,
+      # run "docker compose up -d --force-recreate": a mounted file stays the old
+      # one when git replaces it
+      - ../index.html:/usr/share/nginx/html/index.html:ro
+      - ../app.js:/usr/share/nginx/html/app.js:ro
+      - ../style.css:/usr/share/nginx/html/style.css:ro
       # nginx:alpine renders anything in this directory through envsubst on
       # start, so the template picks up FRIGATE_HOST without a custom image
       - ./nginx.conf.template:/etc/nginx/templates/default.conf.template:ro

@@ -1,7 +1,8 @@
 services:
   frigate-testrig:
     container_name: frigate-testrig
-    # stock upstream, the exact release the home lab fork is built on top of
+    # stock upstream. This release predates Frigate's origin check, so a page on
+    # another host can still connect to it: see the wall's README
     image: ghcr.io/blakeblackshear/frigate:0.18.0-beta2
     restart: unless-stopped
     shm_size: "256mb"

@@ -6,6 +6,7 @@ answer one question honestly: does the wall work against a Frigate that nobody
 has modified?
 
 ```
+mkdir -p config && cp config.yml config/   # a copy, because Frigate writes to it
 docker compose up -d          # on the docker host
 http://<host>:5005/           # Frigate's own UI, to see what it thinks
 ```
@@ -42,7 +43,7 @@ Run against this rig, the wall behaves exactly as it does against the fork:
 - Five cameras pack into three across and two down, filling **56.9%** of a
   1920x1080 canvas. Two fifths of the wall is black. That is the packer this
   project's Frigate fork exists to replace, and it is worth seeing once.
-- Clicking that empty area does nothing, which is correct. `Layout.at()` returns
+- Clicking that empty area does nothing, which is correct. `LayoutFeed.at()` returns
   null when a point is inside no rectangle.
 - Clicking a tile opens that camera full screen.
 - `tearsofsteel` at 2.24:1 is normalised to a 2:1 tile and letterboxed inside it,
@@ -56,8 +57,8 @@ only in go2rtc if it is named under `go2rtc.streams`, and the wall opens
 `live/mse/api/ws?src=<camera>` when a tile is clicked.
 
 Without that block the wall looks like it works: the canvas plays, tiles
-highlight on hover, and then a click leads to a black screen with no error. The
-first version of this rig had exactly that bug. Anyone deploying the wall needs
+highlight on hover, and then a click leads to a message that the camera is not
+restreamed. The first version of this rig had exactly that bug. Anyone deploying the wall needs
 `go2rtc.streams` for every camera they want to be able to click.
 
 ## Notes
