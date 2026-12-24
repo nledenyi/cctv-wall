@@ -14,9 +14,13 @@ const {
 const path = require("path");
 const { pathToFileURL } = require("url");
 
+const { parseAddress, addressProblem } = require("./address");
 const configStore = require("./config");
-const { describe: describeUpdate } = require("./updates");
+const displayRules = require("./displays");
+const frigate = require("./frigate");
+const { isUsableHotkey } = require("./hotkey");
 const { frigateOriginFor, withOrigin } = require("./origin");
+const { describe: describeUpdate } = require("./updates");
 
 let config = null;
 let win = null;
@@ -28,21 +32,27 @@ let placeTimer = null;
 let placed = null;
 let quitting = false;
 let escaped = false;
-let hotkeyOk = true;
+// null, or why the escape shortcut does nothing: "invalid" or "taken"
+let hotkeyProblem = null;
+let loadGeneration = 0;
+let loginTimer = null;
+let loginProblem = null;
 let updateState = { status: "idle" };
 let updater = null;
 
+const alive = (window) => Boolean(window) && !window.isDestroyed();
+
 /* ----------------------------------------------------------------- displays */
 
-const {
-  findDisplay: pickDisplay,
-  describeDisplay: describe,
-} = require("./displays");
-
 const findDisplay = (saved) =>
-  pickDisplay(screen.getAllDisplays(), saved, screen.getPrimaryDisplay());
+  displayRules.findDisplay(
+    screen.getAllDisplays(),
+    saved,
+    screen.getPrimaryDisplay(),
+  );
 
-const describeDisplay = (display) => describe(screen.getAllDisplays(), display);
+const describeDisplay = (display) =>
+  displayRules.describeDisplay(screen.getAllDisplays(), display);
 
 /* ------------------------------------------------------------------ window */
 
@@ -54,14 +64,6 @@ function rendererUrl() {
   }).toString();
   return url.href;
 }
-
-// the host as a certificate would name it: the setting may carry a scheme
-// (wss://host:8971) and may carry a path, and neither is part of the identity
-// being trusted below
-const frigateAuthority = () =>
-  String(config?.frigateHost ?? "")
-    .replace(/^(wss?|https?):\/\//, "")
-    .replace(/\/.*$/, "");
 
 // the escape shortcut drops out of full screen without touching the saved
 // mode, so an unattended wall goes back to kiosk on its next start rather
@@ -75,8 +77,15 @@ const isImmersive = () => effectiveMode() !== "window";
 const windowBounds = (display) =>
   isImmersive() ? display.bounds : display.workArea;
 
+// what a placement depends on. A full screen window has to follow its monitor
+// to a new resolution; a plain one is left where someone dragged it
 const windowState = (display) =>
-  [display.id, effectiveMode(), config.alwaysOnTop].join("|");
+  JSON.stringify([
+    display.id,
+    effectiveMode(),
+    config.alwaysOnTop,
+    isImmersive() && display.bounds,
+  ]);
 
 /**
  * Windows rebuilds the taskbar button when the window enters full screen and
@@ -85,15 +94,17 @@ const windowState = (display) =>
  * answer so the button is never created in the first place.
  */
 function applyTaskbarButton() {
-  if (!win || win.isDestroyed()) return;
+  if (!alive(win)) return;
   win.setSkipTaskbar(isKiosk());
 }
 
 function applyWindowSettings() {
-  if (!win || win.isDestroyed()) return;
+  if (!alive(win)) return;
 
   // a queued placement is about to fight this one, and its display was
-  // resolved from a monitor list that has since changed
+  // resolved from a monitor list that has since changed. The window has
+  // already left full screen for it, though, and may still be on its way out
+  const interrupted = placeTimer !== null;
   clearTimeout(placeTimer);
   placeTimer = null;
 
@@ -110,7 +121,11 @@ function applyWindowSettings() {
     return;
   }
 
-  const wasImmersive = win.isKiosk() || win.isFullScreen();
+  const wasImmersive = interrupted || win.isKiosk() || win.isFullScreen();
+
+  // from here until place() runs the window is nowhere in particular, so a
+  // call that arrives in between must not find the old answer and stop
+  placed = null;
 
   // a fullscreen window cannot be moved, so it has to come out first
   win.setKiosk(false);
@@ -119,7 +134,7 @@ function applyWindowSettings() {
 
   const place = () => {
     placeTimer = null;
-    if (!win || win.isDestroyed()) return;
+    if (!alive(win)) return;
 
     // resolved again rather than captured: a monitor that was still settling
     // when this was queued reports different bounds by the time it runs
@@ -167,30 +182,41 @@ function createWindow() {
     raiseSettings();
   });
 
-  // a dead renderer takes the wall down with it, so bring it back
+  // a dead renderer takes the wall down with it, so bring it back. Not at
+  // once: whatever killed it may still be there, and this must not spin
   win.webContents.on("render-process-gone", () => {
-    if (win && !win.isDestroyed()) win.reload();
+    setTimeout(loadRenderer, RELOAD_AFTER_CRASH_MS);
   });
 
-  // reload() reloads whatever the window is currently showing, so anything
-  // that navigates it once, a file dropped on the kiosk being the realistic
-  // one, becomes the thing the twelve hour timer keeps restoring
+  // nothing should ever navigate this window
   win.webContents.on("will-navigate", (event) => event.preventDefault());
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
 
   // Alt+F4 would otherwise take the wall down for good, since there is nothing
-  // to restart it. Quitting from the tray or the shortcut still works, because
-  // both go through app.quit(), which sets quitting first.
+  // to restart it. Quitting from the tray still works, because app.quit() sets
+  // quitting first.
   win.on("close", (event) => {
     if (isKiosk() && !quitting) event.preventDefault();
   });
 
   win.on("closed", () => {
     win = null;
+    placed = null;
   });
 
   loadRenderer();
 }
+
+/** The wall can be closed while the settings window keeps the app running. */
+function ensureWindow() {
+  if (!alive(win)) createWindow();
+}
+
+/* ------------------------------------------------------------------- login */
+
+const RELOAD_AFTER_CRASH_MS = 3000;
+const LOGIN_RETRY_MS = 5000;
+const LOGIN_RETRY_MAX_MS = 60000;
 
 /**
  * Load the wall, logging in first if it is pointed at Frigate's TLS port.
@@ -198,11 +224,90 @@ function createWindow() {
  * Awaited rather than fired alongside: the renderer opens its sockets as soon
  * as it parses, and a cookie that arrives after that is a cookie the handshake
  * did not carry.
+ *
+ * Every reload goes through here, never win.reload(), so that each one also
+ * renews the session. Only the newest call counts: a save can overtake a login
+ * that is still waiting for its answer.
  */
 async function loadRenderer() {
-  await loginToFrigate();
-  if (win && !win.isDestroyed()) win.loadURL(rendererUrl());
+  const generation = ++loadGeneration;
+  clearTimeout(loginTimer);
+
+  const outcome = await signIn(generation);
+  if (generation !== loadGeneration || !alive(win)) return;
+
+  // loaded even without a session, so the wall can say that it is trying
+  win.loadURL(rendererUrl());
+  if (outcome === "retry") retryLogin(generation, LOGIN_RETRY_MS);
 }
+
+/**
+ * Keep trying to log in, and load the wall again once it works.
+ *
+ * The usual case is a wall PC that boots faster than Frigate does. The page
+ * cannot get out of that by itself: its sockets reconnect forever without the
+ * cookie they need.
+ */
+function retryLogin(generation, wait) {
+  loginTimer = setTimeout(async () => {
+    const outcome = await signIn(generation);
+    if (generation !== loadGeneration || !alive(win)) return;
+
+    if (outcome === "ready") win.loadURL(rendererUrl());
+    if (outcome === "retry") {
+      retryLogin(generation, Math.min(wait * 2, LOGIN_RETRY_MAX_MS));
+    }
+  }, wait);
+}
+
+/**
+ * Get a Frigate session into the cookie jar, if this address needs one.
+ *
+ * The renderer runs at file://, so a wss:// socket to Frigate is cross-site and
+ * Chromium would drop a cookie without an explicit SameSite. We own the cookie
+ * jar, so it is stored with sameSite "no_restriction".
+ *
+ * @returns {Promise<"ready" | "retry" | "rejected">}
+ */
+async function signIn(generation) {
+  const address = parseAddress(config.frigateHost);
+  const { frigateUser, frigatePassword } = config;
+
+  // port 5000 needs no login, and sending credentials to it in the clear would
+  // be a worse default than not being logged in
+  if (!address?.secure || !frigateUser || !frigatePassword) {
+    setLoginProblem(null);
+    return "ready";
+  }
+
+  const result = await frigate.login(address, frigateUser, frigatePassword);
+  if (generation !== loadGeneration) return "retry";
+
+  setLoginProblem(result.ok ? null : result.message);
+  if (!result.ok) return result.rejected ? "rejected" : "retry";
+
+  try {
+    await session.defaultSession.cookies.set({
+      ...result.cookie,
+      url: `https://${address.host}`,
+      secure: true,
+      httpOnly: true,
+      sameSite: "no_restriction",
+    });
+  } catch (err) {
+    setLoginProblem(`Could not store the Frigate session (${err.message})`);
+    return "rejected";
+  }
+  return "ready";
+}
+
+function setLoginProblem(message) {
+  if (message) console.warn("frigate login:", message);
+  loginProblem = message;
+  sendToSettings("source:problem", sourceProblem());
+}
+
+const sourceProblem = () => addressProblem(config) ?? loginProblem;
 
 /* ---------------------------------------------------------------- settings */
 
@@ -224,6 +329,9 @@ function applyAutoStart() {
 }
 
 function toggleEscape() {
+  // nothing to leave, and flipping it anyway would hold back the next mode
+  // chosen in the settings
+  if (config.windowMode === "window") return;
   escaped = !escaped;
   applyWindowSettings();
   buildTrayMenu();
@@ -231,66 +339,46 @@ function toggleEscape() {
 
 function applyHotkey() {
   globalShortcut.unregisterAll();
-  hotkeyOk = true;
-  if (!config.escapeHotkey) return true;
+  hotkeyProblem = null;
+  const hotkey = config.escapeHotkey;
+  if (!hotkey) return;
 
-  try {
-    hotkeyOk = globalShortcut.register(config.escapeHotkey, toggleEscape);
-  } catch (err) {
-    // an accelerator electron cannot parse throws out of register rather than
-    // returning false, and this runs inside applyAll, so letting it escape
-    // takes the reload timer and the screen listeners down with it
-    console.warn(
-      `escape shortcut ${config.escapeHotkey} is not valid:`,
-      err.message,
-    );
-    hotkeyOk = false;
-    return false;
+  if (!isUsableHotkey(hotkey)) {
+    hotkeyProblem = "invalid";
+  } else {
+    try {
+      // false means another application got there first
+      if (!globalShortcut.register(hotkey, toggleEscape)) hotkeyProblem = "taken";
+    } catch {
+      // a key electron cannot parse throws, and must not stop applyAll
+      hotkeyProblem = "invalid";
+    }
   }
 
-  if (!hotkeyOk) {
-    // another application got there first, which is silent unless it is said
-    // somewhere: the settings window reads this back
-    console.warn(`escape shortcut ${config.escapeHotkey} is already taken`);
-  }
-  return hotkeyOk;
+  if (hotkeyProblem) console.warn(`escape shortcut ${hotkey}: ${hotkeyProblem}`);
 }
 
 function applyReloadTimer() {
   clearInterval(reloadTimer);
   reloadTimer = null;
-
-  // setInterval clamps a delay over about 24.8 days to 1ms, which would turn
-  // a large hours value into a continuous reload rather than never
-  const hours = Math.min(
-    Math.max(Number(config.reloadHours) || 0, 0),
-    configStore.MAX_RELOAD_HOURS,
-  );
-  if (!hours) return;
+  if (!config.reloadHours) return;
 
   // a page that runs for months leaks somewhere; reloading it is cheap
   reloadTimer = setInterval(
     () => {
-      // loadRenderer rather than reload: this is also the only thing that runs
-      // on a wall left alone for weeks, so it is where an expired Frigate
-      // session gets renewed
-      if (win && !win.isDestroyed()) loadRenderer();
+      if (alive(win)) loadRenderer();
     },
-    hours * 60 * 60 * 1000,
+    config.reloadHours * 60 * 60 * 1000,
   );
 }
 
-function applyAll({ reloadRenderer } = {}) {
+function applyAll() {
   applyWindowSettings();
   applyPowerSave();
   applyAutoStart();
-  const hotkeyOk = applyHotkey();
+  applyHotkey();
   applyReloadTimer();
   buildTrayMenu();
-
-  if (reloadRenderer && win && !win.isDestroyed()) loadRenderer();
-
-  return hotkeyOk;
 }
 
 /* -------------------------------------------------------------------- tray */
@@ -303,7 +391,7 @@ function buildTrayMenu() {
       { label: "Settings", click: openSettings },
       {
         label: "Reload",
-        click: () => win && !win.isDestroyed() && win.reload(),
+        click: () => (alive(win) ? loadRenderer() : createWindow()),
       },
       // the shortcut can be taken by another application, so this is the
       // route out of kiosk that cannot fail to register
@@ -331,24 +419,28 @@ function buildTrayMenu() {
   );
 }
 
+function showWall() {
+  if (alive(win)) win.show();
+  else createWindow();
+}
+
 function createTray() {
   tray = new Tray(path.join(__dirname, "tray.png"));
   tray.setToolTip("CCTV Wall");
-  tray.on("double-click", () => win && !win.isDestroyed() && win.show());
+  tray.on("double-click", showWall);
   buildTrayMenu();
 }
 
 /* --------------------------------------------------------- settings window */
 
 function openSettings() {
-  if (settingsWin && !settingsWin.isDestroyed()) return settingsWin.focus();
+  if (alive(settingsWin)) return settingsWin.focus();
 
   // open on whichever screen the wall is on, and never taller than that
   // screen: the settings are worth nothing if half of them are off the bottom
-  const on =
-    win && !win.isDestroyed()
-      ? screen.getDisplayMatching(win.getBounds())
-      : screen.getPrimaryDisplay();
+  const on = alive(win)
+    ? screen.getDisplayMatching(win.getBounds())
+    : screen.getPrimaryDisplay();
 
   const width = 560;
   const height = Math.min(800, on.workAreaSize.height - 80);
@@ -393,12 +485,16 @@ function openSettings() {
  * calls this after it.
  */
 function raiseSettings() {
-  if (!settingsWin || settingsWin.isDestroyed()) return;
+  if (!alive(settingsWin)) return;
   // moveTop for the z-order, focus for the keyboard: a window can be visible
   // and still not be where typing goes
   settingsWin.moveTop();
   settingsWin.focus();
 }
+
+const sendToSettings = (channel, value) => {
+  if (alive(settingsWin)) settingsWin.webContents.send(channel, value);
+};
 
 /* ----------------------------------------------------------------- updates */
 
@@ -407,9 +503,7 @@ const updateView = () =>
 
 function setUpdateState(patch) {
   updateState = { ...updateState, ...patch };
-  if (settingsWin && !settingsWin.isDestroyed()) {
-    settingsWin.webContents.send("update:state", updateView());
-  }
+  sendToSettings("update:state", updateView());
 }
 
 /**
@@ -478,212 +572,72 @@ ipcMain.handle("update:act", async (_event, action) => {
   return updateView();
 });
 
-ipcMain.handle("config:get", () => {
-  const displays = screen.getAllDisplays();
-  const resolved = findDisplay(config.display);
+/* ------------------------------------------------------- settings requests */
+
+/** Everything the settings page paints. */
+function settingsView() {
+  const primary = screen.getPrimaryDisplay();
 
   return {
     config,
+    limits: configStore.LIMITS,
     version: app.getVersion(),
     // reported on open, not only after a save: a shortcut that never
     // registered is otherwise a key that silently does nothing
-    hotkeyOk,
-    escaped,
+    hotkeyProblem,
+    sourceProblem: sourceProblem(),
     // the window opens on whatever findDisplay picks, so the picker is told
     // that answer rather than restating the matching rules and drifting
-    resolvedDisplayIndex: displays.findIndex((d) => d.id === resolved.id),
-    displays: displays.map((d, index) => ({
-      label: d.label,
-      index,
+    displayId: findDisplay(config.display).id,
+    displays: screen.getAllDisplays().map((d, index) => ({
+      id: d.id,
+      label: d.label || `Display ${index + 1}`,
       width: d.bounds.width,
       height: d.bounds.height,
-      primary: d.id === screen.getPrimaryDisplay().id,
+      primary: d.id === primary.id,
     })),
   };
-});
+}
+
+ipcMain.handle("config:get", settingsView);
 
 ipcMain.handle("config:save", (_event, next) => {
-  const hostChanged = next.frigateHost !== config.frigateHost;
-  const idleChanged = next.idleReturnSeconds !== config.idleReturnSeconds;
-  // new credentials are worth nothing until the renderer is reloaded with the
-  // cookie they buy, and the reload is where the login happens
-  const loginChanged =
-    next.frigateUser !== config.frigateUser ||
-    next.frigatePassword !== config.frigatePassword;
-
-  config = { ...config, ...next };
+  const previous = config;
+  config = configStore.normalize({ ...config, ...next });
   configStore.save(config);
-  const hotkeyOk = applyAll({
-    reloadRenderer: hostChanged || idleChanged || loginChanged,
-  });
 
-  // the settings window shows this next to the field, since a shortcut that
-  // did not take is the difference between leaving kiosk and not
-  return { config, hotkeyOk };
+  // a mode picked here is meant to be seen, whatever the shortcut did before
+  if (config.windowMode !== previous.windowMode) escaped = false;
+
+  // the renderer reads these at load, and the login happens on the way there
+  const reload = [
+    "frigateHost",
+    "frigateUser",
+    "frigatePassword",
+    "idleReturnSeconds",
+  ].some((key) => config[key] !== previous[key]);
+
+  const hadWindow = alive(win);
+  ensureWindow();
+  applyAll();
+  if (reload && hadWindow) loadRenderer();
+
+  return settingsView();
 });
 
-ipcMain.handle("config:pickDisplay", (_event, index) => {
-  const displays = screen.getAllDisplays();
-  config.display = displays[index] ? describeDisplay(displays[index]) : null;
-  configStore.save(config);
-  applyWindowSettings();
-  return config.display;
+ipcMain.handle("config:pickDisplay", (_event, id) => {
+  const display = screen.getAllDisplays().find((d) => d.id === id);
+  // unplugged since the list was drawn: keep what there was, and the answer
+  // redraws the list
+  if (display) {
+    config.display = describeDisplay(display);
+    configStore.save(config);
+    applyWindowSettings();
+  }
+  return settingsView();
 });
 
-/* ------------------------------------------------------------------- login */
-
-/**
- * Log in to Frigate and put the session cookie where the renderer's sockets
- * will carry it.
- *
- * Only needed for Frigate's TLS port: a stock install has auth.enabled true and
- * guards /ws and /live/ behind it. Two details make this work where a browser
- * page cannot:
- *
- * - Frigate's CSRF check passes any request with no Origin header, which is
- *   what a request from here is. A page always sends one and never gets the
- *   preflight it would need.
- * - The renderer runs at file://, so a wss:// socket to Frigate is cross-site
- *   and Chromium would drop a cookie without an explicit SameSite. We own the
- *   cookie jar, so it is stored with sameSite "no_restriction".
- */
-async function loginToFrigate() {
-  const host = frigateAuthority();
-  if (!host || !config.frigateUser || !config.frigatePassword) return;
-
-  // the http port needs no login, and sending credentials to it in the clear
-  // would be a worse default than not being logged in
-  if (!/^(wss|https):\/\//i.test(config.frigateHost)) return;
-
-  const body = JSON.stringify({
-    user: config.frigateUser,
-    password: config.frigatePassword,
-  });
-
-  const setCookie = await new Promise((resolve) => {
-    const req = require("https").request(
-      {
-        host: host.split(":")[0],
-        port: Number(host.split(":")[1]) || 443,
-        path: "/api/login",
-        method: "POST",
-        timeout: 8000,
-        rejectUnauthorized: false,
-        headers: {
-          "Content-Type": "application/json",
-          "Content-Length": Buffer.byteLength(body),
-        },
-      },
-      (res) => {
-        res.resume();
-        if (res.statusCode !== 200) {
-          console.warn("frigate login rejected:", res.statusCode);
-          return resolve(null);
-        }
-        resolve([].concat(res.headers["set-cookie"] || [])[0] || null);
-      },
-    );
-
-    req.on("timeout", () => req.destroy());
-    req.on("error", (err) => {
-      console.warn("frigate login failed:", err.message);
-      resolve(null);
-    });
-    req.end(body);
-  });
-
-  if (!setCookie) return;
-
-  // the cookie name is configurable in Frigate (auth.cookie_name), so it is
-  // read back off the response rather than assumed to be frigate_token
-  const [pair] = setCookie.split(";");
-  const index = pair.indexOf("=");
-  if (index < 1) return;
-
-  try {
-    await session.defaultSession.cookies.set({
-      url: `https://${host}`,
-      name: pair.slice(0, index).trim(),
-      value: pair.slice(index + 1).trim(),
-      secure: true,
-      httpOnly: true,
-      sameSite: "no_restriction",
-    });
-  } catch (err) {
-    console.warn("could not store the frigate cookie:", err.message);
-  }
-}
-
-/* ------------------------------------------------------------------- probe */
-
-// The two places a Frigate answers, in the order worth trying. 5000 is the
-// unauthenticated http port; 8971 is TLS and, on a stock Frigate, wants a
-// login. Both are published by the official compose file.
-const CANDIDATES = [
-  { scheme: "http", port: 5000, answer: (h) => `${h}:5000` },
-  { scheme: "https", port: 8971, answer: (h) => `wss://${h}:8971` },
-];
-
-/**
- * Ask one candidate whether a Frigate is listening.
- *
- * Any HTTP reply counts, including 401: a stock Frigate requires auth on 8971,
- * so demanding a 200 would report the secure port as absent. What is being
- * tested is "is it there", not "may I in", and the certificate is not verified
- * because Frigate signs its own.
- */
-function probeOne(host, candidate) {
-  return new Promise((resolve) => {
-    const lib = candidate.scheme === "https" ? require("https") : require("http");
-    const req = lib.request(
-      {
-        host,
-        port: candidate.port,
-        path: "/api/version",
-        method: "GET",
-        timeout: 3000,
-        rejectUnauthorized: false,
-      },
-      (res) => {
-        res.resume();
-        resolve(res.statusCode > 0);
-      },
-    );
-
-    req.on("timeout", () => req.destroy());
-    req.on("error", () => resolve(false));
-    req.end();
-  });
-}
-
-// bare "10.0.0.5" is what someone types; anything more specific is a decision
-// they have already made and is left alone
-const isBareHost = (value) => /^[a-z0-9.-]+$/i.test(value);
-
-ipcMain.handle("frigate:test", async (_event, raw) => {
-  const value = String(raw || "").trim();
-  if (!value) return { ok: false, message: "Enter an address first" };
-
-  if (!isBareHost(value)) {
-    return { ok: false, message: "Enter just the host, without port or scheme" };
-  }
-
-  for (const candidate of CANDIDATES) {
-    if (await probeOne(value, candidate)) {
-      const answer = candidate.answer(value);
-      return {
-        ok: true,
-        host: answer,
-        message:
-          candidate.port === 8971
-            ? `Found Frigate on ${answer}. This port needs a login`
-            : `Found Frigate on ${answer}`,
-      };
-    }
-  }
-
-  return { ok: false, message: `No Frigate on ${value}, ports 5000 or 8971` };
-});
+ipcMain.handle("frigate:find", (_event, host) => frigate.findFrigate(host));
 
 /* ------------------------------------------------------------------- start */
 
@@ -692,7 +646,9 @@ if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
   app.on("second-instance", () => {
-    if (win && !win.isDestroyed()) win.show();
+    // before startup has got that far there is no window to show yet, and one
+    // is about to appear anyway
+    if (config) showWall();
     // the realistic second launch is someone double-clicking the shortcut
     // again because the first one looked like it did nothing, which is exactly
     // the first run this must not bury the settings window on
@@ -701,22 +657,14 @@ if (!app.requestSingleInstanceLock()) {
 
   // Frigate generates its own certificate for its TLS port, so wss:// to it
   // fails verification and the socket dies with nothing a page can catch.
-  // The exception is granted to the configured host and to nothing else: a
-  // blanket accept would cover every request this app ever makes, and the
-  // point of pointing it at wss:// was to stop trusting the network.
+  // That encrypts the connection without proving who is at the other end.
   app.on("certificate-error", (event, _contents, url, _error, _cert, callback) => {
-    let host;
-    try {
-      host = new URL(url).host;
-    } catch {
-      return callback(false);
-    }
-
-    if (host && host === frigateAuthority()) {
-      event.preventDefault();
-      return callback(true);
-    }
-    callback(false);
+    const trusted = frigate.trustsCertificateOf(
+      url,
+      parseAddress(config?.frigateHost),
+    );
+    if (trusted) event.preventDefault();
+    callback(trusted);
   });
 
   app
@@ -732,7 +680,10 @@ if (!app.requestSingleInstanceLock()) {
       session.defaultSession.webRequest.onBeforeSendHeaders(
         { urls: ["ws://*/*", "wss://*/*"] },
         (details, callback) => {
-          const origin = frigateOriginFor(details.url, frigateAuthority());
+          const origin = frigateOriginFor(
+            details.url,
+            parseAddress(config.frigateHost),
+          );
           callback({
             requestHeaders: origin
               ? withOrigin(details.requestHeaders, origin)
@@ -759,16 +710,8 @@ if (!app.requestSingleInstanceLock()) {
 
       applyAll();
 
-      // A first run has nowhere to connect to, and the wall's own answer for
-      // that is a reconnect loop behind a "Check the Frigate address" line:
-      // the right message in the wrong place, full screen and on top, with the
-      // settings window it is asking for nowhere in sight. Open it.
-      //
-      // After applyAll, not before: both windows want always-on-top, so the
-      // one raised last is the one you can actually reach. That is necessary
-      // and not sufficient - the wall raises itself again later, from
-      // ready-to-show and from every monitor change - so raiseSettings runs
-      // after each of those too.
+      // A first run has nowhere to connect to, and the wall can only say so.
+      // After applyAll, so it ends up on top: see raiseSettings.
       if (!config.frigateHost) openSettings();
     })
     .catch((err) => {
@@ -787,6 +730,7 @@ if (!app.requestSingleInstanceLock()) {
     globalShortcut.unregisterAll();
     clearInterval(reloadTimer);
     clearTimeout(placeTimer);
+    clearTimeout(loginTimer);
     if (blockerId !== null) powerSaveBlocker.stop(blockerId);
   });
 }

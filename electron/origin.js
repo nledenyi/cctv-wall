@@ -13,24 +13,15 @@
  * Frigate's own origin. Every other site stays as refused as it was.
  */
 
-// the host part of an authority ("host", "host:port", "[v6]:port"), lower case
-const hostOf = (authority) =>
-  String(authority ?? "")
-    .trim()
-    .toLowerCase()
-    .replace(/^\[([^\]]*)\](:\d+)?$/, "[$1]")
-    .replace(/^([^[\]:]+):\d+$/, "$1");
-
 /**
  * The Origin to send with a WebSocket handshake, or null to leave it alone.
  *
  * @param {string} requestUrl the socket URL the renderer is opening
- * @param {string} authority  the configured Frigate host, without scheme or path
+ * @param {ReturnType<import("./address").parseAddress>} address the configured Frigate
  * @returns {string | null}
  */
-function frigateOriginFor(requestUrl, authority) {
-  const wanted = hostOf(authority);
-  if (!wanted) return null;
+function frigateOriginFor(requestUrl, address) {
+  if (!address) return null;
 
   let url;
   try {
@@ -40,7 +31,8 @@ function frigateOriginFor(requestUrl, authority) {
   }
 
   if (url.protocol !== "ws:" && url.protocol !== "wss:") return null;
-  if (url.hostname.toLowerCase() !== wanted) return null;
+  // ws and wss are special schemes, so URL has lower-cased this one too
+  if (url.hostname !== address.hostname) return null;
 
   // Frigate compares host names and ignores ports, but the origin of a page
   // that Frigate itself served would carry its port, so send that
@@ -63,4 +55,4 @@ function withOrigin(headers, origin) {
   return next;
 }
 
-module.exports = { frigateOriginFor, withOrigin, hostOf };
+module.exports = { frigateOriginFor, withOrigin };

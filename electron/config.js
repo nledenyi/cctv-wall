@@ -3,6 +3,7 @@
 const fs = require("fs");
 const path = require("path");
 const { app } = require("electron");
+const { normalizeAddress } = require("./address");
 
 const DEFAULTS = {
   // empty on purpose: it is how first run is recognised, see main.js
@@ -31,8 +32,7 @@ const DEFAULTS = {
 
 // setInterval clamps a delay over about 24.8 days to 1ms, so an hours value
 // with nothing holding it down turns into a continuous reload loop
-const MAX_RELOAD_HOURS = 168;
-const MAX_IDLE_SECONDS = 86400;
+const LIMITS = { reloadHours: 168, idleReturnSeconds: 86400 };
 
 const file = () => path.join(app.getPath("userData"), "config.json");
 
@@ -65,35 +65,77 @@ function migrate(saved, config) {
     config.escapeHotkey = saved.quitHotkey;
   }
 
-  delete config.kiosk;
-  delete config.fullscreen;
-  delete config.quitHotkey;
   return config;
 }
 
+/**
+ * Make a config safe to run with, wherever it came from: the settings window,
+ * or a file that was edited by hand. Keys that are not settings are dropped.
+ */
+function normalize(input) {
+  const config = {};
+  for (const [key, fallback] of Object.entries(DEFAULTS)) {
+    config[key] = input[key] ?? fallback;
+  }
+
+  for (const [key, max] of Object.entries(LIMITS)) {
+    config[key] = clamp(config[key], max);
+  }
+  if (!MODES.includes(config.windowMode)) {
+    config.windowMode = DEFAULTS.windowMode;
+  }
+  config.frigateHost = normalizeAddress(config.frigateHost);
+  // not the password: a space at the end of one can be deliberate
+  config.frigateUser = String(config.frigateUser).trim();
+  config.escapeHotkey = String(config.escapeHotkey).trim();
+  return config;
+}
+
+/**
+ * The saved config, or the defaults when there is none.
+ *
+ * A file that cannot be used is not worth refusing to start over, but it is
+ * not a first run either: it holds an address and a login somebody typed, and
+ * the next save would replace it. So it is moved aside first.
+ */
 function load() {
+  let text;
   try {
-    const saved = JSON.parse(fs.readFileSync(file(), "utf8"));
-    const config = migrate(saved, { ...DEFAULTS, ...saved });
+    text = fs.readFileSync(file(), "utf8");
+  } catch (err) {
+    if (err.code !== "ENOENT") console.warn("config not readable:", err.message);
+    return { ...DEFAULTS };
+  }
 
-    // the settings window is not the only way these get set: the file is
-    // editable by hand, and out of range numbers matter here
-    config.reloadHours = clamp(config.reloadHours, MAX_RELOAD_HOURS);
-    config.idleReturnSeconds = clamp(
-      config.idleReturnSeconds,
-      MAX_IDLE_SECONDS,
-    );
-
-    return config;
-  } catch {
-    // a missing or unreadable config is not worth refusing to start over
+  try {
+    // Notepad has been known to save a byte order mark, which JSON refuses
+    const saved = JSON.parse(text.replace(/^\uFEFF/, ""));
+    return normalize(migrate(saved, { ...DEFAULTS, ...saved }));
+  } catch (err) {
+    console.warn(`config not usable, kept as ${file()}.bad:`, err.message);
+    try {
+      fs.renameSync(file(), `${file()}.bad`);
+    } catch (renameErr) {
+      console.warn("could not move it aside:", renameErr.message);
+    }
     return { ...DEFAULTS };
   }
 }
 
+/** Written beside the real file and swapped in, so a power cut loses nothing. */
 function save(config) {
+  const text = JSON.stringify(config, null, 2);
+  const temporary = `${file()}.tmp`;
+
   fs.mkdirSync(path.dirname(file()), { recursive: true });
-  fs.writeFileSync(file(), JSON.stringify(config, null, 2));
+  fs.writeFileSync(temporary, text);
+  try {
+    fs.renameSync(temporary, file());
+  } catch (err) {
+    // Windows refuses while something, a virus scanner usually, has it open
+    console.warn("could not swap the config in, writing it:", err.message);
+    fs.writeFileSync(file(), text);
+  }
 }
 
-module.exports = { load, save, MAX_RELOAD_HOURS, MAX_IDLE_SECONDS };
+module.exports = { load, save, normalize, LIMITS };

@@ -3,7 +3,12 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const { frigateOriginFor, withOrigin, hostOf } = require("./origin");
+const { parseAddress } = require("./address");
+const origin = require("./origin");
+
+const { withOrigin } = origin;
+const frigateOriginFor = (url, setting) =>
+  origin.frigateOriginFor(url, parseAddress(setting));
 
 test("a socket to the configured Frigate gets Frigate's own origin", () => {
   assert.equal(
@@ -66,10 +71,11 @@ test("no configured host or a broken URL changes nothing", () => {
   assert.equal(frigateOriginFor("not a url", "frigate.example"), null);
 });
 
-test("hostOf strips ports, keeps IPv6 brackets", () => {
-  assert.equal(hostOf("Frigate.Example:5000"), "frigate.example");
-  assert.equal(hostOf("10.0.0.5"), "10.0.0.5");
-  assert.equal(hostOf("[fd00::5]:5000"), "[fd00::5]");
+test("an IPv6 Frigate is matched too", () => {
+  assert.equal(
+    frigateOriginFor("wss://[fd00::5]:8971/ws", "wss://[FD00::5]:8971"),
+    "https://[fd00::5]:8971",
+  );
 });
 
 test("withOrigin replaces an Origin in any letter case", () => {

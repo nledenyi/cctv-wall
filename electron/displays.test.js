@@ -22,8 +22,28 @@ test("no saved monitor means the primary", () => {
 });
 
 test("the saved monitor is found by name", () => {
-  const saved = { label: "DELL U2723QE", index: 1, originX: 1920, originY: 0 };
+  // the position and the index both point at the laptop
+  const saved = { label: "DELL U2723QE", index: 0, originX: 0, originY: 0 };
   assert.equal(findDisplay([LAPTOP, WALL], saved, PRIMARY), WALL);
+});
+
+test("of two monitors with one name, the position picks", () => {
+  const left = display(4, "DELL", 0, 0);
+  const right = display(5, "DELL", 1920, 0);
+  const saved = describeDisplay([left, right], right);
+  assert.equal(findDisplay([left, right], saved, left), right);
+});
+
+test("both halves of the position count", () => {
+  const above = display(6, "A", 1920, -1080);
+  const saved = { label: "gone", index: 9, originX: 1920, originY: 0 };
+  assert.equal(findDisplay([above, WALL], saved, above), WALL);
+});
+
+test("a monitor saved without a name is not matched on having none", () => {
+  const nameless = display(7, "", 0, 0);
+  const saved = { label: "", index: 9, originX: 1920, originY: 0 };
+  assert.equal(findDisplay([nameless, WALL], saved, nameless), WALL);
 });
 
 test("a renumbered monitor is still found by name", () => {

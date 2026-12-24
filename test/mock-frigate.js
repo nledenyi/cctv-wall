@@ -13,6 +13,9 @@
 
 const fs = require("fs");
 const http = require("http");
+const https = require("https");
+const os = require("os");
+const { execFileSync } = require("child_process");
 const path = require("path");
 const { WebSocketServer } = require("ws");
 
@@ -42,7 +45,22 @@ function readClip() {
 
 const clip = readClip();
 
-async function startMock() {
+// made on the spot, so that no private key has to live in the repo
+function selfSigned() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cctv-cert-"));
+  const [key, cert] = ["key.pem", "cert.pem"].map((f) => path.join(dir, f));
+  execFileSync(
+    "openssl",
+    ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2"].concat(
+      ["-subj", "/CN=mock", "-keyout", key, "-out", cert],
+    ),
+    { stdio: "ignore" },
+  );
+  return { key: fs.readFileSync(key), cert: fs.readFileSync(cert) };
+}
+
+/** With `tls` it behaves like Frigate's 8971: self-signed, and wants a login. */
+async function startMock({ tls = false } = {}) {
   const mock = {
     streams: { birdseye: "play" },
     layout: {
@@ -52,6 +70,8 @@ async function startMock() {
     // every stream socket: { src, at, closedAt, request }
     connections: [],
     layoutRequests: 0,
+    // the Origin of every socket, stream or layout
+    origins: [],
     // while false, a socket upgrade is accepted and never answered
     answer: true,
   };
@@ -60,12 +80,24 @@ async function startMock() {
   const streamSockets = new Set();
   const wss = new WebSocketServer({ noServer: true });
 
-  const server = http.createServer((req, res) => {
+  const SESSION = "mock_token=signed-in";
+
+  const server = tls
+    ? https.createServer(selfSigned(), handle)
+    : http.createServer(handle);
+
+  function handle(req, res) {
+    if (tls && req.method === "POST" && req.url === "/api/login") {
+      // SameSite as Frigate sends it, which a file:// page's socket would lose
+      return res
+        .writeHead(200, { "Set-Cookie": `${SESSION}; HttpOnly; SameSite=lax` })
+        .end();
+    }
     const page = PAGE[req.url.split("?")[0]];
     if (!page) return res.writeHead(404).end();
     res.writeHead(200, { "Content-Type": page[1] });
     res.end(fs.readFileSync(path.join(ROOT, page[0])));
-  });
+  }
 
   const sendLayout = (ws) =>
     ws.send(
@@ -109,7 +141,7 @@ async function startMock() {
   }
 
   const rawSockets = new Set();
-  server.on("connection", (socket) => {
+  server.on(tls ? "secureConnection" : "connection", (socket) => {
     rawSockets.add(socket);
     socket.on("error", () => {});
     socket.on("close", () => rawSockets.delete(socket));
@@ -117,6 +149,10 @@ async function startMock() {
 
   server.on("upgrade", (req, socket, head) => {
     if (!mock.answer) return;
+    if (tls && !req.headers.cookie?.includes(SESSION)) {
+      return socket.end("HTTP/1.1 401 Unauthorized\r\n\r\n");
+    }
+    mock.origins.push(req.headers.origin);
     const url = new URL(req.url, "http://mock");
     wss.handleUpgrade(req, socket, head, (ws) => {
       if (url.pathname === "/live/mse/api/ws") {
@@ -132,7 +168,8 @@ async function startMock() {
   });
 
   await new Promise((done) => server.listen(0, "127.0.0.1", done));
-  mock.url = `http://127.0.0.1:${server.address().port}/`;
+  mock.host = `127.0.0.1:${server.address().port}`;
+  mock.url = `http://${mock.host}/`;
   mock.connectionsTo = (src) => mock.connections.filter((c) => c.src === src);
   mock.pushLayout = (layout) => {
     mock.layout = layout;

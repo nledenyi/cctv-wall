@@ -65,7 +65,7 @@ test("the old flags are not written back", () => {
 
 test("out of range numbers are clamped, not trusted", () => {
   const config = loadWith({ reloadHours: 720, idleReturnSeconds: -5 });
-  assert.equal(config.reloadHours, store.MAX_RELOAD_HOURS);
+  assert.equal(config.reloadHours, store.LIMITS.reloadHours);
   assert.equal(config.idleReturnSeconds, 0);
 });
 
@@ -110,4 +110,44 @@ test("an escape shortcut already set wins over the old key", () => {
     escapeHotkey: "Control+Shift+E",
   });
   assert.equal(config.escapeHotkey, "Control+Shift+E");
+});
+
+test("a file that is not usable is kept, not overwritten", () => {
+  const file = path.join(dir, "config.json");
+  fs.writeFileSync(file, '{"frigateHost": "10.0.0.5:5000", ');
+  store.save(store.load());
+  assert.match(fs.readFileSync(`${file}.bad`, "utf8"), /10\.0\.0\.5/);
+});
+
+test("a byte order mark does not cost anyone their config", () => {
+  const file = path.join(dir, "config.json");
+  fs.writeFileSync(file, '\uFEFF{"frigateHost": "10.0.0.5:5000"}');
+  assert.equal(store.load().frigateHost, "10.0.0.5:5000");
+});
+
+test("what is saved is what is loaded, with nothing left behind", () => {
+  const config = store.normalize({
+    frigateHost: "wss://nas:8971",
+    windowMode: "kiosk",
+    display: { label: "DELL", index: 1, originX: 1920, originY: 0 },
+  });
+  store.save(config);
+  assert.deepEqual(store.load(), config);
+  assert.ok(!fs.existsSync(path.join(dir, "config.json.tmp")));
+});
+
+test("normalize refuses what the settings page should never send", () => {
+  const config = store.normalize({
+    windowMode: "nonsense",
+    reloadHours: 1e6,
+    surprise: true,
+  });
+  assert.equal(config.windowMode, "window");
+  assert.equal(config.reloadHours, store.LIMITS.reloadHours);
+  assert.ok(!("surprise" in config));
+});
+
+test("Frigate's TLS port without a scheme is read as TLS", () => {
+  assert.equal(store.normalize({ frigateHost: "nas:8971" }).frigateHost, "wss://nas:8971");
+  assert.equal(store.normalize({ frigateHost: "nas:5000" }).frigateHost, "nas:5000");
 });

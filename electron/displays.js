@@ -15,11 +15,14 @@ function findDisplay(displays, saved, primary) {
   if (!displays.length) return primary;
   if (!saved) return primary;
 
+  const at = (d) =>
+    d.bounds.x === saved.originX && d.bounds.y === saved.originY;
+
   return (
+    // two monitors of the same model share a label, so position breaks the tie
+    (saved.label && displays.find((d) => d.label === saved.label && at(d))) ||
     (saved.label && displays.find((d) => d.label === saved.label)) ||
-    displays.find(
-      (d) => d.bounds.x === saved.originX && d.bounds.y === saved.originY,
-    ) ||
+    displays.find(at) ||
     displays[saved.index] ||
     primary
   );
